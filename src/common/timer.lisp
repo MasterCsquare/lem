@@ -4,8 +4,12 @@
    :timer-manager
    :send-timer-notification
    :with-timer-manager
+   :set-global-timer-manager
+   :global-timer-manager
+   :without-timer-manager-binding
    :running-timer
    :timer-error
+   :cancels-timer-function-p
    :timer
    :timer-name
    :timer-expired-p
@@ -24,23 +28,81 @@
 (defvar *running-timer*)
 (defun running-timer () *running-timer*)
 
+;; The timer manager that start-timer gives a timer: the one of the innermost
+;; with-timer-manager, else the global one (set-global-timer-manager).
+;; Unbound until either sets it.
 (defvar *timer-manager*)
 
-(defgeneric send-timer-notification (timer-manager continue))
+(defgeneric send-timer-notification (timer-manager continue)
+  (:documentation "Have CONTINUE, which runs a timer's function, called where
+TIMER-MANAGER runs its timers (the editor's: in the editor thread)."))
 
 (defclass timer-manager ()
-  ())
+  ()
+  (:documentation "A timer manager that drops the notifications: the functions
+of its timers (not of idle timers, which the editor loop runs itself) do not
+run. Subclasses say where they run (the editor's runs them in the editor
+thread)."))
+
+(defmethod send-timer-notification ((timer-manager timer-manager) continue)
+  "Drop the notification: CONTINUE is not called."
+  (declare (ignore continue)))
 
 (defmethod get-microsecond-time ((timer-manager timer-manager))
   (values
    (floor (/ (get-internal-real-time)
              (load-time-value (/ internal-time-units-per-second 1000))))))
 
+;; The global value is read and set as SBCL's symbol-global-value: a
+;; binding of with-timer-manager in this thread does not hide it.
+(defun global-timer-manager ()
+  "Return the global timer manager (set-global-timer-manager), which the
+threads in no with-timer-manager use, or NIL when there is none."
+  #+sbcl (handler-case (sb-ext:symbol-global-value '*timer-manager*)
+           (unbound-variable () nil))
+  #-sbcl (and (boundp '*timer-manager*) *timer-manager*))
+
+(defun set-global-timer-manager (timer-manager)
+  "Make TIMER-MANAGER the timer manager of the threads that are in no
+with-timer-manager: the editor's, which every thread reads unless a
+with-timer-manager binds another, also the threads that the editor does not
+make, such as the REPL of a self connection. On SBCL it sets the global
+value also from inside a binding; elsewhere, call it in no
+with-timer-manager and in a thread made in none (see
+without-timer-manager-binding), as a binding would take the value."
+  #+sbcl (setf (sb-ext:symbol-global-value '*timer-manager*) timer-manager)
+  #-sbcl (setf *timer-manager* timer-manager))
+
+(defun call-without-timer-manager-binding (function)
+  (let ((bt2:*default-special-bindings*
+          (remove '*timer-manager* bt2:*default-special-bindings* :key #'car)))
+    (funcall function)))
+
+(defmacro without-timer-manager-binding (() &body body)
+  "Run BODY so that the threads made in it read the global timer manager
+(set-global-timer-manager), not the one of a with-timer-manager around it."
+  `(call-without-timer-manager-binding (lambda () ,@body)))
+
 (defun call-with-timer-manager (timer-manager function)
-  (setf *timer-manager* timer-manager)
-  (funcall function))
+  ;; A binding, not a setf: the manager of a test must not stay after it,
+  ;; for the later tests and for a running Lem that the tests are run in.
+  ;; The threads made in FUNCTION start with TIMER-MANAGER bound too, as
+  ;; with-implementation does for the implementation; a timer's own thread
+  ;; needs none, as start-timer gives it the manager. The entry of an outer
+  ;; with-timer-manager is removed, so that a thread is given only the
+  ;; innermost one.
+  (let* ((*timer-manager* timer-manager)
+         (bt2:*default-special-bindings*
+           (acons '*timer-manager* timer-manager
+                  (remove '*timer-manager* bt2:*default-special-bindings*
+                          :key #'car))))
+    (funcall function)))
 
 (defmacro with-timer-manager (timer-manager &body body)
+  "Run BODY with TIMER-MANAGER as the timer manager of the timers started in
+it, in this thread and in the threads made directly in it (bt2:make-thread;
+not in the threads those make). The manager before is back when BODY
+returns."
   `(call-with-timer-manager ,timer-manager (lambda () ,@body)))
 
 (define-condition timer-error (error)
@@ -49,6 +111,20 @@
   (:report (lambda (c s)
              (with-slots (timer condition) c
                (format s "Error running timer ~S: ~A" (timer-name timer) condition)))))
+
+(defgeneric cancels-timer-function-p (condition)
+  (:documentation "Return true if the error CONDITION, signalled in a timer's
+function, cancels that function rather than reporting a failure: it is not
+given to the timer's handle-function nor wrapped in a timer-error, and the
+timer's function just returns, so that the code around the timer (other
+timers, a command waiting in sit-for) is not interrupted by it. The editor
+says so for an abort (C-g in a prompt the timer opened). A repeating timer
+goes on: one whose function prompts and should stop on C-g handles the
+abort itself.")
+  (:method (condition)
+    "Any other error is a failure of the timer's function."
+    (declare (ignore condition))
+    nil))
 
 (defgeneric timer-expired-p (timer))
 (defgeneric expire-timer (timer))
@@ -101,11 +177,16 @@
   (let ((*running-timer* timer))
     (handler-case
         (if (timer-handle-function timer)
-            (handler-bind ((error (timer-handle-function timer)))
+            (handler-bind ((error (lambda (condition)
+                                    (unless (cancels-timer-function-p condition)
+                                      (funcall (timer-handle-function timer)
+                                               condition)))))
               (funcall (timer-function timer)))
             (funcall (timer-function timer)))
       (error (condition)
-        (error 'timer-error :timer timer :condition condition)))))
+        ;; A cancelled function just returns.
+        (unless (cancels-timer-function-p condition)
+          (error 'timer-error :timer timer :condition condition))))))
 
 
 ;;; timer
@@ -217,7 +298,11 @@
 
 (defun stop-idle-timer (timer)
   (expire-timer timer)
-  (setf *idle-timer-list* (delete timer *idle-timer-list*)))
+  ;; Also out of the processed timers: a repeating timer stopped while it
+  ;; runs (by its handle-function) must not be put back when the idle time
+  ;; ends.
+  (setf *idle-timer-list* (delete timer *idle-timer-list*)
+        *processed-idle-timer-list* (delete timer *processed-idle-timer-list*)))
 
 (defun start-idle-timers ()
   (flet ((update-last-time-in-idle-timers ()

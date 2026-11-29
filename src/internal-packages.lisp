@@ -326,6 +326,7 @@
    :window-delete-hook
    :window-leave-hook
    :window-use-modeline-p
+   :window-height-without-modeline
    :window-redraw
    :current-window
    :last-focused-window
@@ -803,6 +804,7 @@
    :update-foreground
    :update-background
    :update-cursor-shape
+   :cursor-blink-off-p
    :display-width
    :display-height
    :display-title
