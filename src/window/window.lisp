@@ -246,6 +246,22 @@ This is the content area in which the buffer is displayed, without any side marg
 (defun (setf window-parameter) (value window parameter)
   (setf (getf (window-parameters window) parameter) value))
 
+(defun window-height-fixed-p (window)
+  "Whether WINDOW keeps its height when the windows are balanced or fitted
+to the frame again (balance-windows, a resize of the display)."
+  (window-parameter window 'height-fixed))
+
+(defun (setf window-height-fixed-p) (value window)
+  (setf (window-parameter window 'height-fixed) value))
+
+(defun window-width-fixed-p (window)
+  "Whether WINDOW keeps its width when the windows are balanced or fitted
+to the frame again (balance-windows, a resize of the display)."
+  (window-parameter window 'width-fixed))
+
+(defun (setf window-width-fixed-p) (value window)
+  (setf (window-parameter window 'width-fixed) value))
+
 (defmethod hide-cursor ((window window))
   (set-window-cursor-invisible t window))
 
@@ -334,10 +350,40 @@ This is the content area in which the buffer is displayed, without any side marg
     (setf (frame-window-tree frame) window)))
 
 (defun teardown-windows (frame)
-  (mapc #'%free-window (window-list frame))
-  (mapc #'%free-window (frame-floating-windows frame))
-  (mapc #'%free-window (uiop:ensure-list (frame-leftside-window frame)))
-  (mapc #'%free-window (uiop:ensure-list (frame-rightside-window frame)))
+  "Free the windows of FRAME: the window tree, the floating windows (side
+windows among them), the windows attached to them, and the header windows
+that no other frame has.  Each is freed once and marked deleted, so that a
+later delete-window does nothing.  A frame never set up has no window tree.
+All are freed even if freeing one signals an error (see map-protected)."
+  (labels ((free (window)
+             ;; Marked first, so that a window whose freeing failed is not
+             ;; freed again.
+             (unless (window-deleted-p window)
+               (setf (window-deleted-p window) t)
+               (map-protected (lambda (w)
+                                (if (eq w window)
+                                    (%free-window w)
+                                    (free w)))
+                              (remove nil (list (window-attached-window window)
+                                                window)))))
+           (shared-header-p (header)
+             (some (lambda (other)
+                     (and (not (eq other frame))
+                          (member header (frame-header-windows other))))
+                   (all-frames))))
+    ;; A side window is a floating window too: FREE skips it the second time.
+    ;; make-frame gives each new frame the header windows of the current one
+    ;; (each frame-multiplexer tab has the tab bar): a header window is freed
+    ;; with the last frame that has it.
+    (map-protected #'free
+                   (append (when (frame-window-tree frame)
+                             (window-list frame))
+                           (frame-floating-windows frame)
+                           (remove nil (list (frame-leftside-window frame)
+                                             (frame-rightside-window frame)
+                                             (frame-bottomside-window frame)))
+                           (remove-if #'shared-header-p
+                                      (frame-header-windows frame)))))
   (values))
 
 (defun adjust-view-point (window)
@@ -823,25 +869,34 @@ You can pass in the optional argument WINDOW-LIST to replace the default
 ;;; buffers
 (defun get-buffer-windows (buffer &key (frame (current-frame))
                                        (include-floating-windows nil))
-  (loop :for window :in (append (window-list frame)
-                                (when include-floating-windows
-                                  (frame-floating-windows frame))
-                                (when include-floating-windows
-                                  (uiop:ensure-list (frame-leftside-window frame)))
-                                (when include-floating-windows
-                                  (uiop:ensure-list (frame-rightside-window frame))))
+  "Return the windows of FRAME that show BUFFER, each once.
+With INCLUDE-FLOATING-WINDOWS, the floating windows and the side windows
+(left, right and bottom) are included too.
+Header windows (frame-header-windows) never are: each draws into a buffer of
+its own and is not a place to show another buffer."
+  ;; A side window is a floating window, so it is usually in
+  ;; frame-floating-windows as well: remove-duplicates keeps it once.
+  (loop :for window :in (remove-duplicates
+                         (append (window-list frame)
+                                 (when include-floating-windows
+                                   (append (frame-floating-windows frame)
+                                           (remove nil
+                                                   (list (frame-leftside-window frame)
+                                                         (frame-rightside-window frame)
+                                                         (frame-bottomside-window frame))))))
+                         :from-end t)
         :when (eq buffer (window-buffer window))
-        :collect window))
+          :collect window))
 
 (defun other-buffer ()
-  (let ((buffer-list (buffer-list)))
+  (let ((buffer-list (frame-buffer-list)))
     (dolist (win (window-list))
       (setq buffer-list
             (remove (window-buffer win)
                     buffer-list)))
-    (if (null buffer-list)
-        (car (buffer-list))
-        (car buffer-list))))
+    (or (car buffer-list)
+        (car (frame-buffer-list))
+        (current-buffer))))
 
 (defun change-buffer-p (window)
   (window-parameter window 'change-buffer))
@@ -998,7 +1053,14 @@ You can pass in the optional argument WINDOW-LIST to replace the default
       (t
        (if kill-buffer
            (delete-buffer (window-buffer window))
-           (switch-to-buffer (bury-buffer (window-buffer window)) nil))
+           (progn
+             (bury-buffer (window-buffer window))
+             ;; Take the next buffer from this frame's buffers, not from the
+             ;; whole buffer list, so that a frame used as a workspace keeps
+             ;; showing its own buffers.
+             (switch-to-buffer (or (car (frame-buffer-list))
+                                   (primordial-buffer))
+                               nil)))
        (unless (deleted-window-p parent-window)
          (setf (current-window) parent-window))))))
 
@@ -1060,18 +1122,27 @@ You can pass in the optional argument WINDOW-LIST to replace the default
 ;;;
 (defun adjust-all-window-size ()
   "Resize all windows to fit the current display dimensions.
-Each header window is set to full display width and its preferred height.
-If the display is too small for the windows (see window-layout-fits-p), they
-are left as they are, and drawn clipped until it grows."
-  (unless (window-layout-fits-p (balanced-window-layout))
+Each header window is set to full display width and its preferred height,
+below the header windows before it; the windows of the frame keep their
+share of it (a window whose height or width is fixed keeps it).  If the
+display is too small for the windows (see window-layout-fits-p), they are
+left as they are, and drawn clipped until it grows."
+  (unless (window-layout-fits-p (window-layout (window-tree) t))
     (return-from adjust-all-window-size))
-  (dolist (window (frame-header-windows (current-frame)))
-    (window-set-size window (display-width) (header-window-height window)))
+  ;; Each header window below the ones above it: when one is deleted, the
+  ;; ones under it move up.
+  (let ((y 0))
+    (dolist (window (frame-header-windows (current-frame)))
+      (window-set-pos window 0 y)
+      (window-set-size window (display-width) (header-window-height window))
+      (incf y (header-window-height window))))
+  (alexandria:when-let (window (frame-leftside-window (current-frame)))
+    (place-leftside-window window))
   (alexandria:when-let (window (frame-rightside-window (current-frame)))
     (resize-rightside-window window))
   (alexandria:when-let (window (frame-bottomside-window (current-frame)))
-    (resize-bottomside-window window (window-height window)))
-  (balance-windows))
+    (place-bottomside-window window (window-height window)))
+  (resize-windows-proportionally))
 
 (defun update-on-display-resized ()
   (lem-if:resize-display-before (implementation))

@@ -34,6 +34,7 @@
   (:use :cl
         :lem/common/killring
         :lem/common/timer
+        :lem/common/backtrace
         :lem/common/command
         :lem/common/color
         :lem/common/queue
@@ -161,6 +162,12 @@
    :syntax-variable-attribute
    :syntax-type-attribute
    :syntax-builtin-attribute
+   :paren-color-1
+   :paren-color-2
+   :paren-color-3
+   :paren-color-4
+   :paren-color-5
+   :paren-color-6
    :document-header1-attribute
    :document-header2-attribute
    :document-header3-attribute
@@ -227,6 +234,9 @@
    :get-frame
    :all-frames
    :current-frame
+   :current-frame-ready-p
+   :*frame-buffer-list-function*
+   :frame-buffer-list
    :unmap-frame
    :setup-frame
    :teardown-frame
@@ -285,7 +295,8 @@
    :kill-buffer-hook)
   ;; window-tree.lisp
   (:export
-   :balance-windows)
+   :balance-windows
+   :resize-windows-proportionally)
   ;; window.lisp
   (:export
    :line-wrap
@@ -323,6 +334,8 @@
    :last-print-cursor-x
    :last-print-cursor-y
    :window-parameter
+   :window-height-fixed-p
+   :window-width-fixed-p
    :window-delete-hook
    :window-leave-hook
    :window-use-modeline-p
@@ -563,6 +576,7 @@
   (:export
    :*editor-abort-hook*
    :*exit-editor-hook*
+   :*error-report-hook*
    :exit-editor
    :interactive-p
    :continue-flag
