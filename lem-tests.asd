@@ -8,6 +8,7 @@
                #+sbcl "lem-language-server"
                #+sbcl "lem-language-client"
                #+sbcl "lem-lsp-mode"
+               #+sbcl "lem-ansible-mode"
                "lem-tree-sitter"
                "lem-yaml-mode"
                "lem-markdown-mode"
@@ -81,6 +82,8 @@
                (:file "nix-mode")
                (:file "clojure-mode")
                (:file "typst-mode")
+               (:file "yaml-mode")
+               #+sbcl (:file "ansible-mode")
                (:file "completion")
                (:file "command-line-arguments")
                (:file "window")
